@@ -1,1 +1,3 @@
-# json_prompt_renderer
+# json prompt renderer
+
+![workflow.png](./workflow.png)
