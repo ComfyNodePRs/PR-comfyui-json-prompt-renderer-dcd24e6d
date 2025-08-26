@@ -1,7 +1,7 @@
 import re
 import json
 import ast
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -28,6 +28,51 @@ def _find_first_json_object(s: str) -> str | None:
                 depth -= 1
                 if depth == 0 and start is not None:
                     return s[start : i + 1]
+    return None
+
+def _find_last_json_object(s: str) -> Optional[str]:
+    """
+    문자열에서 마지막으로 완결된 최상위 JSON 오브젝트({ ... })를 찾아 반환.
+    - 따옴표 내부의 { } 는 무시
+    - 이스케이프 처리(\") 고려
+    - 중첩 {} 지원
+    """
+    in_string = False
+    escape = False
+    depth = 0
+    last_start = None
+    last_end = None
+    current_start = None
+
+    for i, ch in enumerate(s):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == '\\':
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        else:
+            if ch == '"':
+                in_string = True
+                continue
+            if ch == '{':
+                if depth == 0:
+                    current_start = i
+                depth += 1
+                continue
+            if ch == '}':
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and current_start is not None:
+                        last_start = current_start
+                        last_end = i + 1
+                        current_start = None
+                continue
+
+    if last_start is not None and last_end is not None:
+        return s[last_start:last_end]
     return None
 
 def _soft_json_cleanup(s: str) -> str:
@@ -109,38 +154,54 @@ DEFAULT_TEMPLATE = (
 # ─────────────────────────────────────────────────────────────────────────────
 class ExtractJSON:
     """
-    입력: text (LLM 원본 출력, 코드펜스/설명 섞여도 OK)
-    출력: json (문자열; 가능한 한 깨끗한 JSON 오브젝트 부분)
+    입력: text (LLM 원본 출력)
+    옵션:
+      - strategy: 'last' 또는 'first' (기본 last)
+      - fallback_to_raw: 파싱 실패 시 정리된 원문 반환 여부
+    출력:
+      - json (STRING): 미니파이된 JSON 문자열
+    우측 프리뷰:
+      - ui.text: pretty-printed JSON (indent=2), 실패 시 원문
     """
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "text": ("STRING", {"multiline": True}),
-                "fallback_to_raw": ("BOOLEAN", {"default": True, "label": "Return raw cleaned substring if JSON parse fails"}),
+                "strategy": (["last", "first"], {"default": "last"}),
+                "fallback_to_raw": ("BOOLEAN", {"default": True}),
             }
         }
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("json",)
     FUNCTION = "extract"
-    CATEGORY = "PromptTools/json"
+    CATEGORY = "PromptTools/Qwen3"
 
-    def extract(self, text: str, fallback_to_raw: bool = True):
-        s = _strip_code_fences(text)
-        candidate = _find_first_json_object(s) or s
+    def extract(self, text: str, strategy: str = "last", fallback_to_raw: bool = True):
+        s = _strip_code_fences(text or "")
+
+        if strategy == "last":
+            candidate = _find_last_json_object(s)
+            if candidate is None:
+                # 마지막이 없으면 전체 문자열에서라도 시도 (보수적 폴백)
+                candidate = s
+        else:  # "first"
+            candidate = _find_first_json_object(s) or s
+
         cleaned = _soft_json_cleanup(candidate)
 
-        # 유효 JSON 보장 시도
         try:
             obj = json.loads(cleaned)
+            # 포트 출력: 미니파이 JSON (파이프 안정)
             out = json.dumps(obj, ensure_ascii=False, separators=(",", ": "))
+            # 프리뷰: 예쁘게
+            ui_str = json.dumps(obj, ensure_ascii=False, indent=2)
         except Exception:
-            # 마지막 시도: 큰따옴표 누락/단따옴표 등은 고치지 않고 원문 반환(보수적)
             out = cleaned if fallback_to_raw else ""
-        ui = {"ui": {"json": [out]}}
-        return (out, ui)
+            ui_str = out  # 프리뷰도 원문
 
+        return (out, {"ui": {"text": (ui_str,)}})
 # ─────────────────────────────────────────────────────────────────────────────
 # Node 2: 템플릿 렌더링 (내부 text input 포함) (Text(JSON) -> Text)
 # ─────────────────────────────────────────────────────────────────────────────
